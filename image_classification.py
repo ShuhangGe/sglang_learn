@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+"""
+Image Classification with SGLang Qwen2.5-VL
+===========================================
+
+Advanced image classification system using SGLang with:
+- GPU tensor parallelism for model distribution
+- Data parallelism for batch processing
+- Structured classification outputs
+- Performance monitoring and optimization
+- Multiple classification strategies
+
+Prerequisites:
+- Multiple GPUs for tensor parallelism (recommended: 2+ GPUs)
+- SGLang with multimodal support
+- Large dataset or batch of images for classification
+"""
+
+import os
+import sys
+import json
+import time
+import asyncio
+import threading
+from typing import List, Dict, Any, Optional, Union, Tuple
+from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
+import multiprocessing as mp
+from pathlib import Path
+import subprocess
+
+import requests
+import numpy as np
+from PIL import Image
+from pydantic import BaseModel, Field
+from openai import OpenAI
+
+# GPU monitoring
+try:
+    import GPUtil
+    import psutil
+    GPU_MONITORING = True
+except ImportError:
+    print("⚠️  Install GPUtil and psutil for GPU monitoring: pip install GPUtil psutil")
+    GPU_MONITORING = False
+
+from server_manager import SGLangServerManager
+
+
+# Structured models for classification
+class ClassificationResult(BaseModel):
+    """Structured output for single image classification."""
+    predicted_class: str = Field(description="Primary predicted class/category")
+    confidence: float = Field(description="Confidence score 0.0-1.0")
+    top_3_classes: List[Dict[str, float]] = Field(description="Top 3 predictions with scores")
+    description: str = Field(description="Detailed description of the image")
+    reasoning: str = Field(description="Explanation for the classification")
+    metadata: Dict[str, Any] = Field(description="Additional metadata")
+
+
+class BatchClassificationResult(BaseModel):
+    """Results for batch classification."""
+    total_images: int = Field(description="Total number of images processed")
+    successful_classifications: int = Field(description="Number of successful classifications")
+    failed_classifications: int = Field(description="Number of failed classifications")
+    processing_time: float = Field(description="Total processing time in seconds")
+    average_time_per_image: float = Field(description="Average time per image")
+    results: List[Dict[str, Any]] = Field(description="Individual results")
+    performance_metrics: Dict[str, float] = Field(description="Performance metrics")
+
+
+@dataclass
+class ClassificationConfig:
+    """Configuration for classification tasks."""
+    model_path: str = "Qwen/Qwen2.5-VL-7B-Instruct"
+    host: str = "0.0.0.0"
+    port: int = 30000
+    
+    # Parallelism settings
+    tp_size: int = 2  # Tensor parallelism (number of GPUs)
+    max_data_workers: int = 4  # Data parallelism workers
+    max_concurrent_requests: int = 8  # Max concurrent API requests
+    
+    # Memory and performance
+    mem_fraction: float = 0.85
+    max_running_requests: int = 100
+    
+    # Classification settings
+    temperature: float = 0.1  # Low for consistent classification
+    max_tokens: int = 1024
+    
+    # Custom classification categories (optional)
+    custom_categories: Optional[List[str]] = None
+
+
+class GPUMonitor:
+    """Monitor GPU usage and performance."""
+    
+    def __init__(self):
+        self.monitoring = GPU_MONITORING
+        self.stats = {
+            "gpu_utilization": [],
+            "memory_usage": [],
+            "temperatures": [],
+            "timestamps": []
+        }
+        self.monitoring_active = False
+        self.monitor_thread = None
+    
+    def start_monitoring(self, interval: float = 1.0):
+        """Start GPU monitoring in background thread."""
+        if not self.monitoring:
+            return
+        
+        self.monitoring_active = True
+        self.monitor_thread = threading.Thread(
+            target=self._monitor_loop,
+            args=(interval,),
+            daemon=True
+        )
+        self.monitor_thread.start()
+        print(f"🔍 GPU monitoring started (interval: {interval}s)")
+    
+    def stop_monitoring(self):
+        """Stop GPU monitoring."""
+        self.monitoring_active = False
+        if self.monitor_thread:
+            self.monitor_thread.join(timeout=2)
+        print("🛑 GPU monitoring stopped")
+    
+    def _monitor_loop(self, interval: float):
+        """Background monitoring loop."""
+        while self.monitoring_active:
+            try:
+                gpus = GPUtil.getGPUs()
+                if gpus:
+                    self.stats["gpu_utilization"].append([gpu.load * 100 for gpu in gpus])
+                    self.stats["memory_usage"].append([gpu.memoryUtil * 100 for gpu in gpus])
+                    self.stats["temperatures"].append([gpu.temperature for gpu in gpus])
+                    self.stats["timestamps"].append(time.time())
+                
+                time.sleep(interval)
+            except Exception as e:
+                print(f"⚠️  GPU monitoring error: {e}")
+                break
+    
+    def get_current_stats(self) -> Dict[str, Any]:
+        """Get current GPU statistics."""
+        if not self.monitoring:
+            return {"error": "GPU monitoring not available"}
+        
+        try:
+            gpus = GPUtil.getGPUs()
+            if not gpus:
+                return {"error": "No GPUs found"}
+            
+            return {
+                "gpu_count": len(gpus),
+                "utilization": [f"{gpu.load * 100:.1f}%" for gpu in gpus],
+                "memory_used": [f"{gpu.memoryUsed}MB" for gpu in gpus],
+                "memory_total": [f"{gpu.memoryTotal}MB" for gpu in gpus],
+                "memory_util": [f"{gpu.memoryUtil * 100:.1f}%" for gpu in gpus],
+                "temperature": [f"{gpu.temperature}°C" for gpu in gpus],
+                "names": [gpu.name for gpu in gpus]
+            }
+        except Exception as e:
+            return {"error": f"Failed to get GPU stats: {e}"}
+    
+    def get_summary_stats(self) -> Dict[str, Any]:
+        """Get summary statistics from monitoring session."""
+        if not self.stats["timestamps"]:
+            return {"error": "No monitoring data available"}
+        
+        try:
+            gpu_count = len(self.stats["gpu_utilization"][0]) if self.stats["gpu_utilization"] else 0
+            
+            summary = {
+                "monitoring_duration": self.stats["timestamps"][-1] - self.stats["timestamps"][0],
+                "data_points": len(self.stats["timestamps"]),
+                "gpu_count": gpu_count
+            }
+            
+            if gpu_count > 0:
+                # Average utilization per GPU
+                avg_util = np.mean(self.stats["gpu_utilization"], axis=0)
+                max_util = np.max(self.stats["gpu_utilization"], axis=0)
+                
+                summary.update({
+                    "avg_gpu_utilization": [f"{util:.1f}%" for util in avg_util],
+                    "max_gpu_utilization": [f"{util:.1f}%" for util in max_util],
+                    "avg_memory_usage": [f"{mem:.1f}%" for mem in np.mean(self.stats["memory_usage"], axis=0)],
+                    "max_temperature": [f"{temp:.1f}°C" for temp in np.max(self.stats["temperatures"], axis=0)]
+                })
+            
+            return summary
+        except Exception as e:
+            return {"error": f"Failed to compute summary: {e}"}
+
+
+class ImageClassificationSystem:
+    """
+    Advanced image classification system with parallel processing.
+    
+    This system provides:
+    - Tensor parallelism across multiple GPUs
+    - Data parallelism for batch processing
+    - Structured classification outputs
+    - Performance monitoring
+    - Multiple classification strategies
+    """
+    
+    def __init__(self, config: ClassificationConfig):
+        """
+        Initialize the classification system.
+        
+        Args:
+            config: ClassificationConfig with all settings
+        """
+        self.config = config
+        self.server_manager = None
+        self.client = None
+        self.gpu_monitor = GPUMonitor()
+        
+        # Performance tracking
+        self.performance_stats = {
+            "total_images_processed": 0,
+            "total_processing_time": 0.0,
+            "successful_classifications": 0,
+            "failed_classifications": 0,
+            "gpu_stats": []
+        }
+    
+    def initialize_system(self) -> bool:
+        """
+        Initialize the classification system with tensor parallelism.
+        
+        Returns:
+            bool: True if initialization successful
+        """
+        print(f"🚀 Initializing Image Classification System")
+        print(f"   Model: {self.config.model_path}")
+        print(f"   Tensor Parallelism: {self.config.tp_size} GPUs")
+        print(f"   Data Workers: {self.config.max_data_workers}")
+        print(f"   Max Concurrent Requests: {self.config.max_concurrent_requests}")
+        
+        # Initialize server manager with tensor parallelism
+        self.server_manager = SGLangServerManager(
+            model_path=self.config.model_path,
+            host=self.config.host,
+            port=self.config.port,
+            mem_fraction=self.config.mem_fraction,
+            enable_multimodal=True,
+            tp_size=self.config.tp_size,  # Enable tensor parallelism
+            max_running_requests=self.config.max_running_requests,
+            custom_args={
+                "disable-cuda-graph": True,  # Often needed for multi-GPU
+                "max-model-len": 4096,
+                "gpu-memory-utilization": self.config.mem_fraction
+            }
+        )
+        
+        # Start server
+        if not self.server_manager.start_server(timeout=600):  # Longer timeout for multi-GPU
+            print("❌ Failed to start server with tensor parallelism")
+            return False
+        
+        # Initialize client
+        if not self.server_manager.is_server_running():
+            print("❌ Server not responsive")
+            return False
+        
+        self.client = OpenAI(
+            base_url=self.server_manager.base_url,
+            api_key="EMPTY"
+        )
+        
+        # Start GPU monitoring
+        self.gpu_monitor.start_monitoring()
+        
+        print("✅ Classification system initialized successfully")
+        return True
+    
+    def create_classification_prompt(self, custom_categories: Optional[List[str]] = None) -> str:
+        """
+        Create a detailed classification prompt.
+        
+        Args:
+            custom_categories: Optional list of specific categories to classify into
+            
+        Returns:
+            str: Formatted classification prompt
+        """
+        base_prompt = """
+Analyze this image and provide a detailed classification. Your response must be in valid JSON format with the following structure:
+
+{
+    "predicted_class": "main category or class name",
+    "confidence": 0.95,
+    "top_3_classes": [
+        {"class": "primary_class", "confidence": 0.95},
+        {"class": "secondary_class", "confidence": 0.85},
+        {"class": "tertiary_class", "confidence": 0.75}
+    ],
+    "description": "detailed description of what you see in the image",
+    "reasoning": "explanation of why you classified it this way",
+    "metadata": {
+        "image_type": "photograph/drawing/screenshot/etc",
+        "scene_setting": "indoor/outdoor/studio/etc",
+        "primary_objects": ["list", "of", "main", "objects"],
+        "colors": ["dominant", "colors"],
+        "style": "realistic/artistic/cartoon/etc"
+    }
+}
+"""
+        
+        if custom_categories:
+            categories_text = "\n".join([f"- {cat}" for cat in custom_categories])
+            base_prompt += f"""
+IMPORTANT: Classify into one of these specific categories:
+{categories_text}
+
+The predicted_class must be exactly one of the categories listed above.
+"""
+        
+        base_prompt += "\n\nRespond ONLY with valid JSON. No additional text or formatting."
+        return base_prompt
+    
+    def encode_image_to_base64(self, image_path: str) -> Optional[str]:
+        """Encode image to base64 for API transmission."""
+        try:
+            with open(image_path, "rb") as image_file:
+                import base64
+                encoded = base64.b64encode(image_file.read()).decode('utf-8')
+                return encoded
+        except Exception as e:
+            print(f"❌ Error encoding image {image_path}: {e}")
+            return None
+    
+    def classify_single_image(self, 
+                            image_path: str,
+                            custom_categories: Optional[List[str]] = None) -> Optional[ClassificationResult]:
+        """
+        Classify a single image.
+        
+        Args:
+            image_path: Path to the image file
+            custom_categories: Optional specific categories
+            
+        Returns:
+            ClassificationResult or None if failed
+        """
+        if not self.client:
+            print("❌ Client not initialized")
+            return None
+        
+        try:
+            # Encode image
+            base64_image = self.encode_image_to_base64(image_path)
+            if not base64_image:
+                return None
+            
+            # Determine MIME type
+            ext = os.path.splitext(image_path)[1].lower()
+            mime_type = {
+                '.jpg': 'image/jpeg',
+                '.jpeg': 'image/jpeg', 
+                '.png': 'image/png',
+                '.gif': 'image/gif',
+                '.webp': 'image/webp'
+            }.get(ext, 'image/jpeg')
+            
+            # Create message
+            prompt = self.create_classification_prompt(custom_categories)
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime_type};base64,{base64_image}",
+                            "detail": "high"
+                        }
+                    }
+                ]
+            }]
+            
+            start_time = time.time()
+            
+            # Make API request
+            response = self.client.chat.completions.create(
+                model=self.config.model_path,
+                messages=messages,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens
+            )
+            
+            processing_time = time.time() - start_time
+            result_text = response.choices[0].message.content
+            
+            # Parse JSON response
+            try:
+                # Clean response
+                json_text = result_text.strip()
+                if json_text.startswith("```json"):
+                    json_text = json_text[7:]
+                if json_text.endswith("```"):
+                    json_text = json_text[:-3]
+                json_text = json_text.strip()
+                
+                # Parse and validate
+                json_data = json.loads(json_text)
+                classification_result = ClassificationResult(**json_data)
+                
+                # Update stats
+                self.performance_stats["successful_classifications"] += 1
+                self.performance_stats["total_processing_time"] += processing_time
+                
+                return classification_result
+                
+            except json.JSONDecodeError as e:
+                print(f"❌ JSON parsing error for {image_path}: {e}")
+                print(f"Raw response: {result_text[:200]}...")
+                self.performance_stats["failed_classifications"] += 1
+                return None
+            except Exception as e:
+                print(f"❌ Validation error for {image_path}: {e}")
+                self.performance_stats["failed_classifications"] += 1
+                return None
+                
+        except Exception as e:
+            print(f"❌ Classification error for {image_path}: {e}")
+            self.performance_stats["failed_classifications"] += 1
+            return None
+    
+    def classify_batch_data_parallel(self, 
+                                   image_paths: List[str],
+                                   custom_categories: Optional[List[str]] = None,
+                                   progress_callback: Optional[callable] = None) -> BatchClassificationResult:
+        """
+        Classify multiple images using data parallelism.
+        
+        Args:
+            image_paths: List of image paths
+            custom_categories: Optional specific categories
+            progress_callback: Optional callback for progress updates
+            
+        Returns:
+            BatchClassificationResult with all results
+        """
+        print(f"🔄 Starting batch classification of {len(image_paths)} images")
+        print(f"   Data Workers: {self.config.max_data_workers}")
+        print(f"   Max Concurrent: {self.config.max_concurrent_requests}")
+        
+        start_time = time.time()
+        results = []
+        
+        def classify_with_progress(image_path: str) -> Dict[str, Any]:
+            """Classify single image with progress tracking."""
+            try:
+                img_start = time.time()
+                classification = self.classify_single_image(image_path, custom_categories)
+                img_time = time.time() - img_start
+                
+                result = {
+                    "image_path": image_path,
+                    "success": classification is not None,
+                    "processing_time": img_time,
+                    "result": classification.model_dump() if classification else None,
+                    "error": None
+                }
+                
+                if progress_callback:
+                    progress_callback(result)
+                
+                return result
+                
+            except Exception as e:
+                result = {
+                    "image_path": image_path,
+                    "success": False,
+                    "processing_time": 0,
+                    "result": None,
+                    "error": str(e)
+                }
+                
+                if progress_callback:
+                    progress_callback(result)
+                
+                return result
+        
+        # Use ThreadPoolExecutor for I/O bound operations (API calls)
+        with ThreadPoolExecutor(max_workers=self.config.max_data_workers) as executor:
+            # Submit all tasks
+            future_to_path = {
+                executor.submit(classify_with_progress, path): path 
+                for path in image_paths
+            }
+            
+            completed = 0
+            for future in as_completed(future_to_path):
+                path = future_to_path[future]
+                try:
+                    result = future.result()
+                    results.append(result)
+                    completed += 1
+                    
+                    # Progress update
+                    success_icon = "✅" if result["success"] else "❌"
+                    print(f"{success_icon} [{completed}/{len(image_paths)}] {os.path.basename(path)}: {result['processing_time']:.2f}s")
+                    
+                except Exception as e:
+                    print(f"❌ [{completed}/{len(image_paths)}] {os.path.basename(path)}: {e}")
+                    results.append({
+                        "image_path": path,
+                        "success": False,
+                        "processing_time": 0,
+                        "result": None,
+                        "error": str(e)
+                    })
+                    completed += 1
+        
+        # Calculate summary statistics
+        total_time = time.time() - start_time
+        successful = sum(1 for r in results if r["success"])
+        failed = len(results) - successful
+        avg_time = total_time / len(results) if results else 0
+        
+        # Get GPU performance metrics
+        gpu_stats = self.gpu_monitor.get_current_stats()
+        
+        # Update global stats
+        self.performance_stats["total_images_processed"] += len(image_paths)
+        
+        # Create batch result
+        batch_result = BatchClassificationResult(
+            total_images=len(image_paths),
+            successful_classifications=successful,
+            failed_classifications=failed,
+            processing_time=total_time,
+            average_time_per_image=avg_time,
+            results=results,
+            performance_metrics={
+                "images_per_second": len(image_paths) / total_time if total_time > 0 else 0,
+                "success_rate": successful / len(image_paths) if image_paths else 0,
+                "total_tokens": sum(r.get("tokens", 0) for r in results if r["success"]),
+                "gpu_utilization": gpu_stats
+            }
+        )
+        
+        print(f"\n📊 Batch Classification Summary:")
+        print(f"   Total Images: {len(image_paths)}")
+        print(f"   Successful: {successful}")
+        print(f"   Failed: {failed}")
+        print(f"   Total Time: {total_time:.2f}s")
+        print(f"   Avg Time/Image: {avg_time:.2f}s")
+        print(f"   Images/Second: {len(image_paths) / total_time:.2f}")
+        print(f"   Success Rate: {successful/len(image_paths)*100:.1f}%")
+        
+        return batch_result
+    
+    def classify_dataset_directory(self, 
+                                 dataset_dir: str,
+                                 custom_categories: Optional[List[str]] = None,
+                                 file_extensions: List[str] = None) -> BatchClassificationResult:
+        """
+        Classify all images in a directory.
+        
+        Args:
+            dataset_dir: Directory containing images
+            custom_categories: Optional specific categories
+            file_extensions: List of allowed file extensions
+            
+        Returns:
+            BatchClassificationResult
+        """
+        if file_extensions is None:
+            file_extensions = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']
+        
+        # Find all image files
+        image_paths = []
+        dataset_path = Path(dataset_dir)
+        
+        if not dataset_path.exists():
+            print(f"❌ Dataset directory not found: {dataset_dir}")
+            return BatchClassificationResult(
+                total_images=0, successful_classifications=0, failed_classifications=0,
+                processing_time=0, average_time_per_image=0, results=[],
+                performance_metrics={}
+            )
+        
+        for ext in file_extensions:
+            image_paths.extend(list(dataset_path.glob(f"**/*{ext}")))
+            image_paths.extend(list(dataset_path.glob(f"**/*{ext.upper()}")))
+        
+        image_paths = [str(p) for p in image_paths]
+        
+        print(f"📁 Found {len(image_paths)} images in {dataset_dir}")
+        
+        if not image_paths:
+            print("⚠️  No images found in directory")
+            return BatchClassificationResult(
+                total_images=0, successful_classifications=0, failed_classifications=0,
+                processing_time=0, average_time_per_image=0, results=[],
+                performance_metrics={}
+            )
+        
+        # Progress callback
+        def progress_callback(result):
+            if result["success"]:
+                pred_class = result["result"]["predicted_class"]
+                confidence = result["result"]["confidence"]
+                print(f"   → {pred_class} ({confidence:.2f})")
+        
+        return self.classify_batch_data_parallel(image_paths, custom_categories, progress_callback)
+    
+    def export_results(self, 
+                      batch_result: BatchClassificationResult,
+                      output_file: str,
+                      format: str = "json") -> bool:
+        """
+        Export classification results to file.
+        
+        Args:
+            batch_result: Batch classification results
+            output_file: Output file path
+            format: Export format ("json", "csv")
+            
+        Returns:
+            bool: True if export successful
+        """
+        try:
+            if format.lower() == "json":
+                with open(output_file, 'w') as f:
+                    json.dump(batch_result.model_dump(), f, indent=2)
+                    
+            elif format.lower() == "csv":
+                import pandas as pd
+                
+                # Flatten results for CSV
+                rows = []
+                for result in batch_result.results:
+                    if result["success"] and result["result"]:
+                        row = {
+                            "image_path": result["image_path"],
+                            "predicted_class": result["result"]["predicted_class"],
+                            "confidence": result["result"]["confidence"],
+                            "processing_time": result["processing_time"],
+                            "description": result["result"]["description"]
+                        }
+                        
+                        # Add top 3 predictions
+                        for i, pred in enumerate(result["result"]["top_3_classes"][:3]):
+                            row[f"top_{i+1}_class"] = pred["class"]
+                            row[f"top_{i+1}_confidence"] = pred["confidence"]
+                        
+                        rows.append(row)
+                
+                df = pd.DataFrame(rows)
+                df.to_csv(output_file, index=False)
+            
+            print(f"📄 Results exported to: {output_file}")
+            return True
+            
+        except Exception as e:
+            print(f"❌ Export failed: {e}")
+            return False
+    
+    def get_system_performance_summary(self) -> Dict[str, Any]:
+        """Get comprehensive system performance summary."""
+        gpu_summary = self.gpu_monitor.get_summary_stats()
+        
+        return {
+            "classification_stats": self.performance_stats,
+            "gpu_performance": gpu_summary,
+            "system_info": {
+                "tensor_parallelism": self.config.tp_size,
+                "data_workers": self.config.max_data_workers,
+                "max_concurrent": self.config.max_concurrent_requests,
+                "memory_fraction": self.config.mem_fraction
+            }
+        }
+    
+    def shutdown(self):
+        """Shutdown the classification system."""
+        print("🛑 Shutting down classification system...")
+        
+        # Stop GPU monitoring
+        self.gpu_monitor.stop_monitoring()
+        
+        # Stop server
+        if self.server_manager:
+            self.server_manager.stop_server()
+        
+        print("✅ Classification system shutdown complete")
+
+
+def create_sample_dataset(dataset_dir: str = "sample_dataset", num_images: int = 10):
+    """Create a sample dataset for testing classification."""
+    os.makedirs(dataset_dir, exist_ok=True)
+    
+    # Sample image URLs for different categories
+    sample_images = {
+        "animals": [
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/3/3a/Cat03.jpg/300px-Cat03.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/7/7a/Humpback_Whale_underwater_shot.jpg/300px-Humpback_Whale_underwater_shot.jpg",
+        ],
+        "vehicles": [
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/9/9a/Red_Ford_Model_A_1930.jpg/300px-Red_Ford_Model_A_1930.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e8/Boeing_777-300ER_Singapore_Airlines.jpg/300px-Boeing_777-300ER_Singapore_Airlines.jpg",
+        ],
+        "nature": [
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/5/50/Vd-Ld-SunFlowers.jpg/300px-Vd-Ld-SunFlowers.jpg",
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e1/FullMoon2010.jpg/300px-FullMoon2010.jpg",
+        ],
+        "buildings": [
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/4/47/New_york_times_square-terabass.jpg/300px-New_york_times_square-terabass.jpg",
+        ]
+    }
+    
+    downloaded = 0
+    for category, urls in sample_images.items():
+        category_dir = os.path.join(dataset_dir, category)
+        os.makedirs(category_dir, exist_ok=True)
+        
+        for i, url in enumerate(urls):
+            if downloaded >= num_images:
+                break
+                
+            try:
+                response = requests.get(url, timeout=30)
+                response.raise_for_status()
+                
+                filename = f"{category}_{i+1}.jpg"
+                filepath = os.path.join(category_dir, filename)
+                
+                with open(filepath, "wb") as f:
+                    f.write(response.content)
+                
+                print(f"📥 Downloaded: {filepath}")
+                downloaded += 1
+                
+            except Exception as e:
+                print(f"❌ Failed to download {url}: {e}")
+        
+        if downloaded >= num_images:
+            break
+    
+    print(f"✅ Sample dataset created with {downloaded} images in {dataset_dir}")
+
+
+def main():
+    """
+    Main function demonstrating image classification with parallelism.
+    """
+    print("🎯 Image Classification with GPU Tensor & Data Parallelism")
+    print("=" * 60)
+    
+    # Configuration
+    config = ClassificationConfig(
+        model_path="Qwen/Qwen2.5-VL-7B-Instruct",
+        tp_size=2,  # Use 2 GPUs for tensor parallelism
+        max_data_workers=4,  # 4 parallel workers for data processing
+        max_concurrent_requests=8,
+        mem_fraction=0.85,
+        custom_categories=[
+            "animals", "vehicles", "nature", "buildings", 
+            "people", "food", "technology", "art", "sports", "other"
+        ]
+    )
+    
+    # Initialize classification system
+    classification_system = ImageClassificationSystem(config)
+    
+    try:
+        # Initialize system with tensor parallelism
+        if not classification_system.initialize_system():
+            print("❌ Failed to initialize classification system")
+            return
+        
+        # Create sample dataset if needed
+        dataset_dir = "sample_dataset"
+        if not os.path.exists(dataset_dir):
+            print("\n📁 Creating sample dataset...")
+            create_sample_dataset(dataset_dir, num_images=12)
+        
+        # Example 1: Single image classification
+        print("\n" + "="*50)
+        print("🖼️  Example 1: Single Image Classification")
+        
+        sample_images = list(Path(dataset_dir).glob("**/*.jpg"))[:3]
+        for img_path in sample_images:
+            print(f"\n🔍 Classifying: {img_path}")
+            result = classification_system.classify_single_image(
+                str(img_path), 
+                config.custom_categories
+            )
+            if result:
+                print(f"   Class: {result.predicted_class}")
+                print(f"   Confidence: {result.confidence:.2f}")
+                print(f"   Description: {result.description[:100]}...")
+        
+        # Example 2: Batch classification with data parallelism
+        print("\n" + "="*50)
+        print("🔄 Example 2: Batch Classification (Data Parallel)")
+        
+        batch_result = classification_system.classify_dataset_directory(
+            dataset_dir,
+            config.custom_categories
+        )
+        
+        # Example 3: Performance analysis
+        print("\n" + "="*50)
+        print("📊 Example 3: Performance Analysis")
+        
+        performance = classification_system.get_system_performance_summary()
+        print(f"GPU Performance Summary:")
+        gpu_perf = performance["gpu_performance"]
+        if "error" not in gpu_perf:
+            print(f"   GPUs Used: {gpu_perf.get('gpu_count', 'Unknown')}")
+            print(f"   Monitoring Duration: {gpu_perf.get('monitoring_duration', 0):.1f}s")
+            if "avg_gpu_utilization" in gpu_perf:
+                for i, util in enumerate(gpu_perf["avg_gpu_utilization"]):
+                    print(f"   GPU {i} Avg Utilization: {util}")
+        
+        print(f"\nClassification Performance:")
+        stats = performance["classification_stats"]
+        print(f"   Total Images: {stats['total_images_processed']}")
+        print(f"   Successful: {stats['successful_classifications']}")
+        print(f"   Failed: {stats['failed_classifications']}")
+        print(f"   Total Time: {stats['total_processing_time']:.2f}s")
+        
+        # Example 4: Export results
+        print("\n" + "="*50)
+        print("📄 Example 4: Export Results")
+        
+        classification_system.export_results(
+            batch_result,
+            "classification_results.json",
+            "json"
+        )
+        
+        try:
+            classification_system.export_results(
+                batch_result,
+                "classification_results.csv",
+                "csv"
+            )
+        except ImportError:
+            print("⚠️  Install pandas for CSV export: pip install pandas")
+        
+        # Example 5: Category distribution analysis
+        print("\n" + "="*50)
+        print("📈 Example 5: Classification Distribution")
+        
+        successful_results = [r for r in batch_result.results if r["success"]]
+        if successful_results:
+            class_counts = {}
+            for result in successful_results:
+                pred_class = result["result"]["predicted_class"]
+                class_counts[pred_class] = class_counts.get(pred_class, 0) + 1
+            
+            print("Category Distribution:")
+            for category, count in sorted(class_counts.items(), key=lambda x: x[1], reverse=True):
+                percentage = count / len(successful_results) * 100
+                print(f"   {category}: {count} images ({percentage:.1f}%)")
+        
+        print("\n" + "="*50)
+        print("✅ Image classification examples completed!")
+        print("💡 Check the exported results files for detailed analysis")
+        
+    except KeyboardInterrupt:
+        print("\n🛑 Interrupted by user")
+    except Exception as e:
+        print(f"❌ Unexpected error: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        # Ensure clean shutdown
+        classification_system.shutdown()
+
+
+if __name__ == "__main__":
+    main()
