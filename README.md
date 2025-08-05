@@ -7,6 +7,7 @@ This repository contains comprehensive examples and tutorials for using SGLang w
 ```
 sglang_learn/
 ├── README.md                      # This documentation
+├── LEARNING_GUIDE.md              # 📚 COMPREHENSIVE LEARNING GUIDE (START HERE!)
 ├── requirements.txt               # Python dependencies
 ├── basic_example.py               # Basic SGLang setup and text interactions
 ├── vision_example.py              # Vision-language capabilities
@@ -39,13 +40,22 @@ sglang_learn/
    - Either download locally or use HuggingFace model ID: `Qwen/Qwen2.5-VL-7B-Instruct`
    - Recommended: 8GB+ GPU memory for 7B model
 
-3. **Basic Test**
+3. **Start Learning**
    ```bash
    cd /home/shuhang/code/sglang_learn
+   
+   # Read the comprehensive learning guide first
+   cat LEARNING_GUIDE.md
+   
+   # Then start with the basic example
    python basic_example.py
    ```
 
-## 📚 Examples Overview
+## 📚 Learning Materials Overview
+
+🎓 **NEW: For the complete learning experience, see [LEARNING_GUIDE.md](LEARNING_GUIDE.md)**
+
+This guide provides a structured learning path with detailed explanations of all concepts, exercises, and assessment criteria.
 
 ### 1. Basic Example (`basic_example.py`)
 **Purpose**: Introduction to SGLang fundamentals
@@ -382,5 +392,17 @@ from server_manager import SGLangServerManager
 from vision_example import SGLangVisionClient
 from advanced_example import SGLangAdvancedClient
 ```
+
+## 🎓 Enhanced Learning Features
+
+**Every file now includes comprehensive educational comments:**
+
+- **📝 200+ detailed comment blocks** explaining SGLang concepts
+- **🔍 Step-by-step code walkthroughs** with learning objectives
+- **💡 Best practices and troubleshooting tips** throughout
+- **📊 Performance optimization guidance** with real examples
+- **🎯 Practical exercises** for hands-on learning
+
+**Start with [LEARNING_GUIDE.md](LEARNING_GUIDE.md) for the complete structured learning experience!**
 
 Happy learning with SGLang and Qwen2.5-VL! 🚀

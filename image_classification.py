@@ -1,61 +1,174 @@
 #!/usr/bin/env python3
 """
-Image Classification with SGLang Qwen2.5-VL
-===========================================
+Image Classification with SGLang Qwen2.5-VL - Advanced Learning Guide
+====================================================================
 
-Advanced image classification system using SGLang with:
-- GPU tensor parallelism for model distribution
-- Data parallelism for batch processing
-- Structured classification outputs
-- Performance monitoring and optimization
-- Multiple classification strategies
+🎓 ADVANCED LEARNING OBJECTIVES:
+This is the most comprehensive example demonstrating production-ready patterns:
+1. GPU TENSOR PARALLELISM: Distributing models across multiple GPUs
+2. DATA PARALLELISM: Processing multiple images simultaneously  
+3. STRUCTURED OUTPUTS: Using Pydantic for type-safe responses
+4. PERFORMANCE MONITORING: Real-time GPU utilization tracking
+5. BATCH PROCESSING: Efficient handling of large image datasets
+6. PRODUCTION PATTERNS: Error handling, logging, and resource management
+
+🔍 WHAT IS TENSOR PARALLELISM?
+Tensor Parallelism (TP) splits a large model across multiple GPUs:
+- Each GPU holds part of the model weights
+- Forward passes are computed across all GPUs
+- Enables using models larger than single GPU memory
+- Reduces per-GPU memory usage but increases communication overhead
+
+🔍 WHAT IS DATA PARALLELISM?  
+Data Parallelism (DP) processes multiple inputs simultaneously:
+- Same model processes different images concurrently
+- Each worker handles independent classification tasks
+- Scales throughput linearly with worker count
+- No communication overhead between workers
+
+🏗️ COMBINED ARCHITECTURE:
+TENSOR PARALLEL (Model Distribution):
+┌─────────────┐  ┌─────────────┐
+│   GPU 0     │  │   GPU 1     │
+│ Model Part A│  │ Model Part B│
+└─────────────┘  └─────────────┘
+        ↕ Model Communication ↕
+
+DATA PARALLEL (Request Processing):
+Worker 1 → [Image A] → [Classification A]
+Worker 2 → [Image B] → [Classification B]  
+Worker 3 → [Image C] → [Classification C]
+Worker 4 → [Image D] → [Classification D]
+
+💡 WHY THIS APPROACH?
+- Handle larger models (tensor parallel)
+- Process more images faster (data parallel)
+- Better GPU utilization
+- Production-ready scalability
 
 Prerequisites:
 - Multiple GPUs for tensor parallelism (recommended: 2+ GPUs)
-- SGLang with multimodal support
-- Large dataset or batch of images for classification
+- SGLang with multimodal support  
+- Understanding of parallel computing concepts
+- Python concurrent programming knowledge
 """
 
-import os
-import sys
-import json
-import time
-import asyncio
-import threading
+# ================================================================================================
+# ADVANCED IMPORTS FOR PARALLEL PROCESSING
+# ================================================================================================
+
+import os        # Operating system interface
+import sys       # System-specific parameters and functions
+import json      # JSON data handling for structured outputs
+import time      # Timing and performance measurement
+import asyncio   # Asynchronous programming (future enhancement)
+import threading # Thread-based parallelism for monitoring
+import subprocess# Process management
+from pathlib import Path  # Object-oriented path handling
+
+# 📊 TYPE SYSTEM & DATA STRUCTURES
 from typing import List, Dict, Any, Optional, Union, Tuple
 from dataclasses import dataclass
+
+# ⚡ PARALLEL PROCESSING
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 import multiprocessing as mp
-from pathlib import Path
-import subprocess
 
-import requests
-import numpy as np
-from PIL import Image
-from pydantic import BaseModel, Field
-from openai import OpenAI
+# 🌐 EXTERNAL LIBRARIES
+import requests                # HTTP requests for image downloading
+import numpy as np            # Numerical computing for statistics
 
-# GPU monitoring
+# 🖼️ IMAGE PROCESSING
+from PIL import Image         # Python Imaging Library
+
+# 📋 STRUCTURED DATA VALIDATION
+from pydantic import BaseModel, Field  # 📚 CRITICAL: Type-safe structured outputs
+
+# 🌐 API CLIENT
+from openai import OpenAI     # OpenAI client for SGLang communication
+
+# 💡 LEARNING: Import Strategy
+# We import specific tools for specific purposes:
+# - concurrent.futures: Thread/process-based parallelism
+# - pydantic: Runtime type validation and structured outputs
+# - numpy: High-performance numerical operations
+# - dataclasses: Lightweight data containers
+
+# 🖥️ GPU MONITORING (OPTIONAL BUT RECOMMENDED)
 try:
-    import GPUtil
-    import psutil
+    import GPUtil   # GPU utilization monitoring
+    import psutil   # System and process monitoring
     GPU_MONITORING = True
+    print("✅ GPU monitoring enabled")
 except ImportError:
     print("⚠️  Install GPUtil and psutil for GPU monitoring: pip install GPUtil psutil")
+    print("   GPU monitoring will be disabled but system will still work")
     GPU_MONITORING = False
 
+# 🔧 CUSTOM SERVER MANAGEMENT
 from server_manager import SGLangServerManager
 
+# 💡 LEARNING: Optional Dependencies
+# GPUtil and psutil are optional but provide valuable insights:
+# - GPUtil: Real-time GPU utilization, memory usage, temperature
+# - psutil: CPU, memory, and process monitoring
+# - System works without them, but monitoring is limited
 
-# Structured models for classification
+
+# ================================================================================================
+# STRUCTURED OUTPUT MODELS (LEARNING: Type-Safe Data Validation)
+# ================================================================================================
+
 class ClassificationResult(BaseModel):
-    """Structured output for single image classification."""
-    predicted_class: str = Field(description="Primary predicted class/category")
-    confidence: float = Field(description="Confidence score 0.0-1.0")
-    top_3_classes: List[Dict[str, float]] = Field(description="Top 3 predictions with scores")
-    description: str = Field(description="Detailed description of the image")
-    reasoning: str = Field(description="Explanation for the classification")
-    metadata: Dict[str, Any] = Field(description="Additional metadata")
+    """
+    🎓 LEARNING: Pydantic Model for Structured Classification Output
+    
+    This demonstrates production-ready structured output patterns:
+    1. TYPE SAFETY: Automatic validation of response structure
+    2. DOCUMENTATION: Self-documenting with field descriptions
+    3. SERIALIZATION: Easy conversion to/from JSON
+    4. IDE SUPPORT: Full autocomplete and type checking
+    
+    💡 WHY STRUCTURED OUTPUTS?
+    - Prevent parsing errors from malformed responses
+    - Provide clear contracts for API responses
+    - Enable easy integration with downstream systems
+    - Support automated testing and validation
+    """
+    
+    # 🏷️ CORE CLASSIFICATION FIELDS
+    predicted_class: str = Field(
+        description="Primary predicted class/category",
+        example="cat"
+    )
+    confidence: float = Field(
+        description="Confidence score 0.0-1.0", 
+        ge=0.0, le=1.0,  # Validation: must be between 0 and 1
+        example=0.95
+    )
+    
+    # 📊 DETAILED PREDICTIONS
+    top_3_classes: List[Dict[str, float]] = Field(
+        description="Top 3 predictions with scores",
+        example=[{"cat": 0.95}, {"dog": 0.03}, {"bird": 0.02}]
+    )
+    
+    # 📝 DESCRIPTIVE FIELDS
+    description: str = Field(
+        description="Detailed description of the image",
+        example="A orange tabby cat sitting on a wooden table"
+    )
+    reasoning: str = Field(
+        description="Explanation for the classification",
+        example="The image shows clear feline features including pointed ears, whiskers, and typical cat posture"
+    )
+    
+    # 🔧 EXTENSIBLE METADATA
+    metadata: Dict[str, Any] = Field(
+        description="Additional metadata",
+        default_factory=dict,
+        example={"image_size": "1024x768", "processing_time": 2.3}
+    )
 
 
 class BatchClassificationResult(BaseModel):
@@ -71,41 +184,92 @@ class BatchClassificationResult(BaseModel):
 
 @dataclass
 class ClassificationConfig:
-    """Configuration for classification tasks."""
-    model_path: str = "Qwen/Qwen2.5-VL-7B-Instruct"
-    host: str = "0.0.0.0"
-    port: int = 30000
+    """
+    🎓 LEARNING: Configuration Management with Dataclasses
     
-    # Parallelism settings
-    tp_size: int = 2  # Tensor parallelism (number of GPUs)
-    max_data_workers: int = 4  # Data parallelism workers
-    max_concurrent_requests: int = 8  # Max concurrent API requests
+    This demonstrates clean configuration patterns:
+    1. CENTRALIZED SETTINGS: All configuration in one place
+    2. TYPE HINTS: Clear parameter types for IDE support
+    3. DEFAULTS: Sensible defaults for quick setup
+    4. DOCUMENTATION: Inline comments explaining each setting
     
-    # Memory and performance
-    mem_fraction: float = 0.85
-    max_running_requests: int = 100
+    💡 CONFIGURATION CATEGORIES:
+    - Model & Network: What model and where to run it
+    - Parallelism: How to distribute work across resources
+    - Performance: Memory and processing tuning
+    - Task-specific: Classification-specific settings
+    """
     
-    # Classification settings
-    temperature: float = 0.1  # Low for consistent classification
-    max_tokens: int = 1024
+    # 🏗️ MODEL & NETWORK CONFIGURATION
+    model_path: str = "Qwen/Qwen2.5-VL-7B-Instruct"  # Model to load
+    host: str = "0.0.0.0"                             # Server host (all interfaces)
+    port: int = 30000                                 # Server port
     
-    # Custom classification categories (optional)
-    custom_categories: Optional[List[str]] = None
+    # ⚡ PARALLELISM SETTINGS (KEY LEARNING AREA)
+    tp_size: int = 2                    # 🔧 Tensor Parallelism: number of GPUs for model
+    max_data_workers: int = 4           # 🔧 Data Parallelism: concurrent image processors  
+    max_concurrent_requests: int = 8    # 🔧 API Concurrency: max simultaneous requests
+    
+    # 💾 MEMORY & PERFORMANCE TUNING
+    mem_fraction: float = 0.85          # GPU memory fraction (85% = aggressive but safe)
+    max_running_requests: int = 100     # Server-side request queue limit
+    
+    # 🎯 CLASSIFICATION-SPECIFIC SETTINGS
+    temperature: float = 0.1            # Low temperature for consistent classification
+    max_tokens: int = 1024             # Sufficient for classification + reasoning
+    
+    # 🏷️ TASK CUSTOMIZATION
+    custom_categories: Optional[List[str]] = None  # Override default categories
+    
+    # 💡 LEARNING NOTES:
+    # - tp_size=2: Distributes model across 2 GPUs (tensor parallel)
+    # - max_data_workers=4: Process 4 images simultaneously (data parallel)  
+    # - max_concurrent_requests=8: Balance between throughput and resource usage
+    # - temperature=0.1: Low randomness for consistent classification results
 
 
 class GPUMonitor:
-    """Monitor GPU usage and performance."""
+    """
+    🎓 LEARNING: Real-time GPU Performance Monitoring
+    
+    This class demonstrates production monitoring patterns:
+    1. BACKGROUND MONITORING: Non-blocking performance tracking
+    2. THREAD SAFETY: Safe concurrent data collection
+    3. METRIC AGGREGATION: Collecting multiple performance metrics
+    4. RESOURCE MANAGEMENT: Proper thread lifecycle management
+    
+    🔍 WHY GPU MONITORING?
+    - Understand resource utilization during parallel processing
+    - Detect performance bottlenecks and optimization opportunities
+    - Monitor for thermal throttling or memory issues
+    - Validate that tensor parallelism is working effectively
+    
+    📊 METRICS COLLECTED:
+    - GPU Utilization: How busy each GPU is (0-100%)
+    - Memory Usage: How much VRAM is being used
+    - Temperature: GPU thermal status
+    - Timestamps: When each measurement was taken
+    """
     
     def __init__(self):
+        # 🔧 MONITORING CAPABILITY
         self.monitoring = GPU_MONITORING
+        
+        # 📊 PERFORMANCE DATA STORAGE
+        # Each list contains time-series data for analysis
         self.stats = {
-            "gpu_utilization": [],
-            "memory_usage": [],
-            "temperatures": [],
-            "timestamps": []
+            "gpu_utilization": [],  # List of [gpu0_util, gpu1_util, ...] for each timestamp
+            "memory_usage": [],     # List of [gpu0_mem%, gpu1_mem%, ...] for each timestamp  
+            "temperatures": [],     # List of [gpu0_temp, gpu1_temp, ...] for each timestamp
+            "timestamps": []        # When each measurement was taken
         }
-        self.monitoring_active = False
-        self.monitor_thread = None
+        
+        # 🔄 THREAD MANAGEMENT
+        self.monitoring_active = False  # Flag to control monitoring thread
+        self.monitor_thread = None      # Thread handle for cleanup
+        
+        # 💡 LEARNING: Thread-based Background Monitoring
+        # We use a separate thread so monitoring doesn't block main processing
     
     def start_monitoring(self, interval: float = 1.0):
         """Start GPU monitoring in background thread."""

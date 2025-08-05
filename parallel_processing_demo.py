@@ -1,31 +1,99 @@
 #!/usr/bin/env python3
 """
-Parallel Processing Demo - Simple Example
-========================================
+Parallel Processing Demo - Educational Guide
+============================================
 
-This script demonstrates the core concepts of GPU tensor parallelism
-and data parallelism with SGLang in a simplified, easy-to-understand format.
+🎓 EDUCATIONAL OBJECTIVES:
+This script provides a clear, step-by-step introduction to parallel processing concepts:
+1. UNDERSTAND the difference between sequential and parallel processing
+2. OBSERVE tensor parallelism (model distribution across GPUs)
+3. MEASURE data parallelism (concurrent image processing)
+4. COMPARE performance gains and efficiency
+5. LEARN when and why to use each approach
 
-Key Concepts Demonstrated:
-1. Tensor Parallelism: Model distributed across multiple GPUs
-2. Data Parallelism: Multiple images processed simultaneously
-3. Performance comparison: Sequential vs Parallel processing
+🔍 CORE CONCEPTS EXPLAINED:
+
+📚 SEQUENTIAL PROCESSING:
+┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐
+│ Image 1 │ -> │ Image 2 │ -> │ Image 3 │ -> │ Image 4 │
+└─────────┘    └─────────┘    └─────────┘    └─────────┘
+Total Time = Time1 + Time2 + Time3 + Time4
+
+⚡ PARALLEL PROCESSING (Data Parallelism):
+┌─────────┐    ┌─────────┐    ┌─────────┐    ┌─────────┐
+│ Image 1 │    │ Image 2 │    │ Image 3 │    │ Image 4 │
+│Worker 1 │    │Worker 2 │    │Worker 3 │    │Worker 4 │
+└─────────┘    └─────────┘    └─────────┘    └─────────┘
+Total Time ≈ Max(Time1, Time2, Time3, Time4)
+
+🖥️ TENSOR PARALLELISM (Under the Hood):
+GPU 0: [Model Part A] ←→ GPU 1: [Model Part B]
+Both GPUs work together on each inference
+
+💡 KEY LEARNING POINTS:
+- Sequential: Simple but slow for large datasets
+- Data Parallel: Faster throughput, scales with workers
+- Tensor Parallel: Enables larger models, reduces per-GPU memory
+- Combined: Best performance for production workloads
+
+🎯 WHEN TO USE:
+- Sequential: Testing, debugging, small datasets
+- Data Parallel: Large datasets, multiple independent tasks
+- Tensor Parallel: Models too large for single GPU
+- Combined: Production systems with high throughput needs
 """
 
-import os
-import time
-import json
-from typing import List, Dict, Any
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+# ================================================================================================
+# IMPORTS FOR PARALLEL PROCESSING DEMONSTRATION
+# ================================================================================================
 
-from server_manager import SGLangServerManager
-from openai import OpenAI
+import os        # File system operations
+import time      # Performance timing and measurement
+import json      # Data serialization (if needed)
+from typing import List, Dict, Any  # Type hints for clarity
+from pathlib import Path           # Modern path handling
+
+# ⚡ PARALLEL PROCESSING
+from concurrent.futures import ThreadPoolExecutor
+# 📚 LEARNING: ThreadPoolExecutor
+# - Manages a pool of worker threads
+# - Distributes tasks across multiple threads
+# - Handles thread creation, management, and cleanup
+# - Perfect for I/O-bound tasks like API calls
+
+# 🔧 SGLang INTEGRATION
+from server_manager import SGLangServerManager  # Our custom server manager
+from openai import OpenAI                      # API client
+
+# 💡 LEARNING NOTE: Import Strategy
+# We keep imports minimal and focused:
+# - concurrent.futures: Core parallel processing
+# - Custom modules: SGLang-specific functionality
+# - Standard library: Basic operations
 
 
 class SimpleParallelDemo:
     """
-    Simplified demonstration of parallel processing concepts.
+    🎓 LEARNING: Educational Parallel Processing Demonstration
+    
+    This class is designed for learning, not production use. It demonstrates:
+    1. CLEAR SEPARATION: Sequential vs parallel processing methods
+    2. PERFORMANCE MEASUREMENT: Timing and efficiency calculations
+    3. VISUAL FEEDBACK: Progress indicators and result comparison
+    4. EDUCATIONAL FOCUS: Simplified code with extensive comments
+    
+    🔍 CLASS DESIGN PRINCIPLES:
+    - Simple and readable code over optimization
+    - Clear method names that explain what they do
+    - Comprehensive logging for learning insights
+    - Side-by-side comparison of approaches
+    
+    💡 LEARNING APPROACH:
+    Instead of complex production systems, this focuses on understanding:
+    - How parallel processing works conceptually
+    - What performance gains are possible
+    - When parallel processing helps vs hurts
+    - How to measure and interpret results
     """
     
     def __init__(self, 
@@ -33,39 +101,79 @@ class SimpleParallelDemo:
                  tp_size: int = 2,
                  max_workers: int = 4):
         """
-        Initialize the demo system.
+        🎓 LEARNING: Demo System Initialization
         
         Args:
             model_path: Path to the model
+                       📚 Can be local path or HuggingFace model ID
             tp_size: Number of GPUs for tensor parallelism
+                    📚 2 = split model across 2 GPUs, 1 = single GPU
             max_workers: Number of parallel workers for data processing
-        """
-        self.model_path = model_path
-        self.tp_size = tp_size
-        self.max_workers = max_workers
-        self.server_manager = None
-        self.client = None
+                        📚 4 = process 4 images simultaneously
         
+        🔍 PARAMETER SELECTION GUIDE:
+        - tp_size: Set to number of available GPUs (1-8 typically)
+        - max_workers: Start with 2-4, increase if you have more CPU cores
+        - Higher values aren't always better (diminishing returns)
+        
+        💡 LEARNING: Why These Specific Values?
+        - tp_size=2: Good balance for learning (not too complex)
+        - max_workers=4: Enough to show parallel benefits without overwhelming
+        - These values work well for most educational scenarios
+        """
+        # 📝 LEARNING: Instance Variable Setup
+        self.model_path = model_path      # Which model to use
+        self.tp_size = tp_size           # GPU count for tensor parallelism
+        self.max_workers = max_workers   # Worker count for data parallelism
+        self.server_manager = None       # Will hold SGLang server manager
+        self.client = None              # Will hold OpenAI client
+        
+        # 📊 EDUCATIONAL DISPLAY
         print(f"🚀 Parallel Processing Demo")
         print(f"   Model: {model_path}")
         print(f"   Tensor Parallelism: {tp_size} GPUs")
         print(f"   Data Workers: {max_workers}")
+        
+        # 💡 LEARNING EXPLANATION
+        print(f"\n🎓 What This Means:")
+        print(f"   • Model will be split across {tp_size} GPUs (if available)")
+        print(f"   • Up to {max_workers} images can be processed simultaneously")
+        print(f"   • Each image classification uses the full distributed model")
+        print(f"   • We'll compare this against sequential (one-at-a-time) processing")
     
     def setup_server(self) -> bool:
-        """Setup SGLang server with tensor parallelism."""
+        """
+        🎓 LEARNING: SGLang Server Setup with Tensor Parallelism
+        
+        This method demonstrates how to configure SGLang for optimal parallel processing.
+        """
         print("\n📡 Setting up server with tensor parallelism...")
         
+        # 🔧 LEARNING: SGLang Server Configuration for Parallelism
         self.server_manager = SGLangServerManager(
             model_path=self.model_path,
             port=30000,
-            enable_multimodal=True,
-            tp_size=self.tp_size,  # This enables tensor parallelism across GPUs
-            mem_fraction=0.8,
-            max_running_requests=50,
+            enable_multimodal=True,        # Required for vision models
+            
+            # 🖥️ TENSOR PARALLELISM CONFIGURATION
+            tp_size=self.tp_size,          # 📚 KEY: This splits model across GPUs
+            
+            # 💾 MEMORY MANAGEMENT
+            mem_fraction=0.8,              # Use 80% of each GPU's memory
+            max_running_requests=50,       # Limit concurrent requests
+            
+            # 🔧 MULTI-GPU OPTIMIZATIONS
             custom_args={
-                "disable-cuda-graph": True,  # Often needed for multi-GPU setups
+                "disable-cuda-graph": True,    # 📚 Often needed for multi-GPU stability
+                # CUDA graphs can cause issues with tensor parallelism
             }
         )
+        
+        # 💡 LEARNING NOTES:
+        # - tp_size=2: Model weights split across 2 GPUs
+        # - Each GPU processes part of each forward pass
+        # - GPUs communicate during inference (adds latency but enables larger models)
+        # - disable-cuda-graph: Prevents optimization conflicts with multi-GPU
         
         if self.server_manager.start_server(timeout=300):
             self.client = OpenAI(

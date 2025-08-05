@@ -1,35 +1,95 @@
 #!/usr/bin/env python3
 """
-Vision Example with SGLang and Qwen2.5-VL
-=========================================
+Vision Example with SGLang and Qwen2.5-VL - Learning Guide
+===========================================================
 
-This script demonstrates the vision capabilities of Qwen2.5-VL using SGLang.
-It covers image processing, multimodal conversations, and various vision tasks.
+🎓 LEARNING OBJECTIVES:
+After completing this example, you will understand:
+1. How vision-language models work with SGLang
+2. Image encoding and transmission to language models
+3. Multimodal prompt construction (text + images)
+4. Different types of vision tasks and applications
+5. Best practices for handling images in production
+
+🔍 WHAT ARE VISION-LANGUAGE MODELS?
+Vision-Language Models (VLMs) like Qwen2.5-VL can process both text and images:
+- They "see" images by converting them to visual tokens
+- They understand spatial relationships and visual concepts
+- They can answer questions about images, describe scenes, extract text, etc.
+- They combine visual understanding with language generation
+
+🏗️ HOW IMAGE PROCESSING WORKS:
+1. IMAGE ENCODING: Images are encoded to base64 strings for API transmission
+2. VISUAL TOKENIZATION: The model converts images to visual tokens
+3. MULTIMODAL FUSION: Visual and text tokens are processed together
+4. GENERATION: The model generates text responses based on both modalities
+
+📊 COMMON VISION TASKS:
+- Image Description: "What do you see in this image?"
+- Visual Question Answering: "How many cars are in this photo?"
+- Text Extraction (OCR): "What text is visible in this image?"
+- Image Comparison: "What are the differences between these images?"
+- Style Analysis: "Describe the artistic style of this painting"
 
 Prerequisites:
 - SGLang installed with multimodal support
 - PIL/Pillow for image processing: pip install pillow
-- Sample images for testing
+- Sample images for testing (automatically downloaded)
+- Understanding of base64 encoding concepts
 """
 
-import os
-import sys
-import base64
-import io
-from PIL import Image
-import requests
-from openai import OpenAI
-from typing import List, Optional, Union
-import signal
-from server_manager import SGLangServerManager
+# ================================================================================================
+# IMPORTS FOR VISION PROCESSING
+# ================================================================================================
+
+import os       # File and directory operations
+import sys      # System-specific parameters and functions
+import base64   # 📚 CRITICAL: For encoding images to transmit over HTTP
+import io       # Input/output operations for image handling
+import requests # For downloading sample images
+import signal   # For graceful shutdown handling
+
+from typing import List, Optional, Union  # Type hints for better code clarity
+
+# 🖼️ IMAGE PROCESSING
+from PIL import Image  # Python Imaging Library for image manipulation
+
+# 🌐 API CLIENT
+from openai import OpenAI  # OpenAI client for SGLang communication
+
+# 🔧 SERVER MANAGEMENT
+from server_manager import SGLangServerManager  # Our custom server manager
+
+# 💡 LEARNING NOTE: Why these specific imports?
+# - base64: Essential for encoding images to send over HTTP APIs
+# - PIL: Standard Python library for image processing and validation
+# - requests: For downloading sample images from the internet
+# - OpenAI: SGLang provides OpenAI-compatible APIs
 
 
 class SGLangVisionClient:
     """
-    Advanced SGLang client specifically designed for vision-language tasks.
+    🎓 LEARNING: Advanced Vision-Language Client
     
-    This class provides methods for processing images with text, handling
-    multiple images, and performing various computer vision tasks.
+    This class demonstrates advanced SGLang patterns for vision tasks:
+    1. Image encoding and transmission
+    2. Multimodal prompt construction
+    3. Different vision task types
+    4. Multiple image handling
+    5. Error handling for vision-specific issues
+    
+    🔍 WHY A SPECIALIZED VISION CLIENT?
+    - Vision tasks have unique requirements (image encoding, multimodal prompts)
+    - Different vision tasks need different prompt patterns
+    - Image handling requires specific error handling
+    - Performance optimization for image processing
+    
+    🏗️ VISION PROCESSING PIPELINE:
+    1. Image validation and loading
+    2. Base64 encoding for API transmission
+    3. Multimodal prompt construction (text + image)
+    4. API request with vision-specific parameters
+    5. Response processing and interpretation
     """
     
     def __init__(self, server_manager: SGLangServerManager):
@@ -59,21 +119,54 @@ class SGLangVisionClient:
     
     def encode_image_to_base64(self, image_path: str) -> Optional[str]:
         """
-        Encode an image file to base64 string.
+        🎓 LEARNING: Image to Base64 Encoding
+        
+        This is a CRITICAL function for vision-language models. Here's why:
+        1. APIs transmit data as text, not binary files
+        2. Base64 encoding converts binary image data to text
+        3. This allows images to be sent over HTTP APIs
+        4. SGLang expects images in base64 format for processing
         
         Args:
             image_path: Path to the image file
             
         Returns:
             str: Base64 encoded image, or None if error
+            
+        🔍 HOW BASE64 ENCODING WORKS:
+        - Takes binary image data (JPEG, PNG, etc.)
+        - Converts to ASCII text representation
+        - Safe for transmission over text-based protocols
+        - Can be decoded back to original image
+        
+        💡 PERFORMANCE NOTE:
+        - Base64 increases data size by ~33%
+        - Larger images = longer processing time
+        - Consider resizing images for better performance
         """
         try:
+            # 📁 LEARNING: File Reading in Binary Mode
+            # Images are binary files, so we must open in "rb" (read binary) mode
             with open(image_path, "rb") as image_file:
+                # 🔢 ENCODING PROCESS:
+                # 1. Read binary image data
+                # 2. Encode to base64 (returns bytes)
+                # 3. Decode to UTF-8 string for JSON transmission
                 encoded = base64.b64encode(image_file.read()).decode('utf-8')
                 return encoded
+                
+        except FileNotFoundError:
+            print(f"❌ Image file not found: {image_path}")
+            return None
+        except PermissionError:
+            print(f"❌ Permission denied reading: {image_path}")
+            return None
         except Exception as e:
             print(f"❌ Error encoding image {image_path}: {e}")
             return None
+            
+        # 💡 LEARNING TIP: Always handle file operations with proper error handling
+        # Images can be corrupted, missing, or have permission issues
     
     def download_sample_image(self, url: str, filename: str) -> bool:
         """
@@ -109,36 +202,70 @@ class SGLangVisionClient:
                             image_paths: Union[str, List[str]],
                             image_detail: str = "auto") -> List[dict]:
         """
-        Create a properly formatted message for vision tasks.
+        🎓 LEARNING: Multimodal Message Construction
+        
+        This function demonstrates how to properly format vision requests:
+        1. Combine text and images in a single message
+        2. Handle multiple images in one request
+        3. Set appropriate image detail levels
+        4. Format everything according to OpenAI's vision API standard
         
         Args:
             text_prompt: Text prompt/question about the image(s)
+                        📚 Examples: "Describe this image", "What objects do you see?"
             image_paths: Single image path or list of image paths
+                        📚 Can be local files or URLs
             image_detail: Image detail level ("low", "high", "auto")
+                         📚 "high" = better quality but slower, "low" = faster but less detail
             
         Returns:
             List[dict]: Formatted message for the API
-        """
-        if isinstance(image_paths, str):
-            image_paths = [image_paths]
+            
+        🔍 MESSAGE FORMAT EXPLAINED:
+        OpenAI vision API expects messages with mixed content:
+        - Text content: {"type": "text", "text": "prompt"}
+        - Image content: {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}
         
+        💡 WHY THIS FORMAT?
+        - Standardized across different vision APIs
+        - Allows mixing text and images flexibly
+        - Supports multiple images in single request
+        - Easy to extend with additional modalities
+        """
+        # 🔄 LEARNING: Input Normalization
+        # Handle both single image (string) and multiple images (list)
+        if isinstance(image_paths, str):
+            image_paths = [image_paths]  # Convert single path to list for uniform processing
+        
+        # 📝 LEARNING: Message Content Structure
+        # Start with text content, then add images
         content = [{"type": "text", "text": text_prompt}]
         
+        # 💡 DESIGN PATTERN: Content is a list that can contain mixed types:
+        # - Text elements: {"type": "text", "text": "..."}
+        # - Image elements: {"type": "image_url", "image_url": {...}}
+        
+        # 🖼️ LEARNING: Image Processing Loop
         for image_path in image_paths:
-            if not os.path.exists(image_path):
+            # 🔍 VALIDATION: Check if local file exists
+            if not image_path.startswith(('http://', 'https://')) and not os.path.exists(image_path):
                 print(f"⚠️  Image not found: {image_path}")
                 continue
                 
-            # Determine if it's a URL or local file
+            # 🌐 LEARNING: URL vs Local File Handling
             if image_path.startswith(('http://', 'https://')):
+                # For URLs, use directly (SGLang can fetch them)
                 image_url = image_path
+                
             else:
-                # Encode local image to base64
+                # 📁 LOCAL FILE PROCESSING
+                # Encode local image to base64 for transmission
                 base64_image = self.encode_image_to_base64(image_path)
                 if not base64_image:
-                    continue
+                    continue  # Skip if encoding failed
                     
-                # Determine MIME type
+                # 🏷️ LEARNING: MIME Type Detection
+                # Different image formats need proper MIME types for data URLs
                 ext = os.path.splitext(image_path)[1].lower()
                 mime_type = {
                     '.jpg': 'image/jpeg',
@@ -146,19 +273,46 @@ class SGLangVisionClient:
                     '.png': 'image/png',
                     '.gif': 'image/gif',
                     '.webp': 'image/webp'
-                }.get(ext, 'image/jpeg')
+                }.get(ext, 'image/jpeg')  # Default to JPEG if unknown
                 
+                # 🔗 DATA URL FORMAT
+                # "data:MIME_TYPE;base64,BASE64_DATA" is the standard format
                 image_url = f"data:{mime_type};base64,{base64_image}"
+                
+                # 💡 WHY DATA URLs?
+                # - Embed image data directly in the request
+                # - No need for separate file uploads
+                # - Works with any image format
             
+            # 📋 LEARNING: Image Content Construction
+            # Add image to content list in OpenAI vision format
             content.append({
-                "type": "image_url",
+                "type": "image_url",           # Indicates this is an image
                 "image_url": {
-                    "url": image_url,
-                    "detail": image_detail
+                    "url": image_url,          # Data URL or HTTP URL
+                    "detail": image_detail     # Processing detail level
                 }
             })
+            
+            # 💡 DETAIL LEVELS EXPLAINED:
+            # - "low": 512px, faster processing, good for simple tasks
+            # - "high": Higher resolution, slower but more detailed analysis
+            # - "auto": SGLang chooses based on image and task
         
+        # 💬 LEARNING: Final Message Format
+        # Return in OpenAI chat format with mixed content
         return [{"role": "user", "content": content}]
+        
+        # 🔍 FINAL MESSAGE STRUCTURE:
+        # [
+        #   {
+        #     "role": "user",
+        #     "content": [
+        #       {"type": "text", "text": "What do you see?"},
+        #       {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}
+        #     ]
+        #   }
+        # ]
     
     def vision_chat(self, 
                    text_prompt: str,
@@ -167,35 +321,70 @@ class SGLangVisionClient:
                    max_tokens: int = 2048,
                    stream: bool = False) -> Optional[str]:
         """
-        Perform vision-language chat with image(s) and text.
+        🎓 LEARNING: Vision-Language Chat Implementation
+        
+        This is the core function that demonstrates how to:
+        1. Combine text prompts with images
+        2. Send multimodal requests to SGLang
+        3. Handle vision-specific responses
+        4. Process both streaming and batch responses
         
         Args:
             text_prompt: Text prompt/question about the image(s)
+                        📚 Examples: "Describe this image", "What objects do you see?"
             image_paths: Single image path or list of image paths
-            temperature: Sampling temperature
+                        📚 Can be local files: "image.jpg" or URLs: "https://..."
+            temperature: Sampling temperature (0.0-2.0)
+                        📚 Lower for factual descriptions, higher for creative interpretations
             max_tokens: Maximum tokens to generate
+                       📚 Vision responses can be long, so allow adequate tokens
             stream: Whether to stream the response
+                   📚 Good for user experience with long descriptions
             
         Returns:
             str: Model response, or None if error
+            
+        🔍 VISION CHAT WORKFLOW:
+        1. Create multimodal message (text + images)
+        2. Send to SGLang via OpenAI-compatible API
+        3. Model processes images and text together
+        4. Generate text response based on visual understanding
+        5. Return formatted response
+        
+        💡 VISION-SPECIFIC CONSIDERATIONS:
+        - Images increase processing time significantly
+        - Larger images = longer processing time
+        - Multiple images = even longer processing time
+        - Vision models are more resource-intensive than text-only
         """
         if not self.client:
             print("❌ Client not initialized")
             return None
         
         try:
+            # 🔧 LEARNING: Multimodal Message Creation
+            # Convert text + images into proper API format
             messages = self.create_vision_message(text_prompt, image_paths)
             
-            print(f"🖼️  Processing {len(image_paths) if isinstance(image_paths, list) else 1} image(s)")
+            # 📊 PROGRESS FEEDBACK
+            num_images = len(image_paths) if isinstance(image_paths, list) else 1
+            print(f"🖼️  Processing {num_images} image(s)")
             print(f"💬 Prompt: {text_prompt[:100]}...")
             
+            # 🌐 LEARNING: Vision API Request
+            # Same API as text-only, but with multimodal messages
             response = self.client.chat.completions.create(
-                model=self.server_manager.model_path,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=stream
+                model=self.server_manager.model_path,  # Must be a vision-capable model
+                messages=messages,                      # Multimodal messages (text + images)
+                temperature=temperature,               # Lower for factual, higher for creative
+                max_tokens=max_tokens,                # Vision responses can be lengthy
+                stream=stream                         # Streaming for better UX
             )
+            
+            # 💡 PERFORMANCE NOTES:
+            # - Vision processing is much slower than text-only
+            # - Processing time scales with image size and number
+            # - Consider using lower image detail for faster responses
             
             if stream:
                 print("📝 Streaming response:")
